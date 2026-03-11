@@ -94,7 +94,7 @@ function renderDLResults(container, rows){
     container.innerHTML = `<div class="card muted">No results.</div>`;
     return;
   }
-  const headers = ["project","omics","model","acc","f1w","f1m","n_train","n_test"];
+  const headers = ["project","omics","model","seed","acc","f1w","f1m","n_train","n_test"];
   const thead = `<thead><tr>${headers.map(h=>`<th>${h}</th>`).join("")}</tr></thead>`;
   const tbody = rows.map(r => `
     <tr>
@@ -334,7 +334,7 @@ function renderMLResults(container, rows){
     container.innerHTML = `<div class="card muted">No results.</div>`;
     return;
   }
-  const headers = ["project","omics","model","acc","f1w","f1m","n_train","n_test"];
+  const headers = ["project","omics","model","seed","acc","f1w","f1m","n_train","n_test"];
   const thead = `<thead><tr>${headers.map(h=>`<th>${h}</th>`).join("")}</tr></thead>`;
   const tbody = rows.map(r => `
     <tr>
@@ -360,7 +360,6 @@ function renderMLResults(container, rows){
     <table class="table">${thead}<tbody>${tbody}</tbody></table>
   `;
 
-  // 仅渲染散点图
   renderScatter(rows);
 
   function fmt(x){ if (x==null || Number.isNaN(x)) return "—"; return (typeof x==="number")? x.toFixed(4): x; }
@@ -415,9 +414,6 @@ window.addEventListener("DOMContentLoaded", async () => {
 });
 
 
-
-
-
 /* =========================
    Part 3 · User-defined Deep Learning
    (biomarker export + auto ENSG→Gene mapping on frontend)
@@ -430,15 +426,12 @@ window.addEventListener("DOMContentLoaded", async () => {
       ? window.safeVal(id, fb)
       : (document.getElementById(id)?.value ?? fb);
 
-  // 前端缓存：ENSG(无版本号) -> 基因名
   const ENSG_CACHE = Object.create(null);
 
-  // 去掉 ENSG 版本号（ENSG00000141510.12 -> ENSG00000141510）
   function stripVersion(id){
     try { return String(id).split(".")[0]; } catch(e){ return String(id); }
   }
 
-  // 单个 ENSG 查询 MyGene.info，返回 symbol（若无则 "—"）
   async function fetchSymbolForEnsg(ensg){
     const bare = stripVersion(ensg);
     if (ENSG_CACHE[bare]) return ENSG_CACHE[bare];
@@ -450,7 +443,6 @@ window.addEventListener("DOMContentLoaded", async () => {
       const j = await r.json();
       let sym = "—";
       if (j && Array.isArray(j.hits) && j.hits.length > 0) {
-        // 取第一条 hits 的 symbol
         const hit = j.hits[0];
         if (hit && hit.symbol) sym = String(hit.symbol);
       }
@@ -463,26 +455,23 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
-  // 批量把某个 biomarker 卡片里的 Gene 列填充（仅填缺失项）
   async function populateGenesForCard(card){
     const rows = Array.from(card.querySelectorAll("tbody tr"));
-    // 顺序逐个查（50 条很快），减少并发引起的限流
     for (const tr of rows) {
       const tds = tr.querySelectorAll("td");
       if (tds.length < 4) continue;
       const ensgCell = tds[1];
       const geneCell = tds[2];
       const cur = (geneCell.textContent || "").trim();
-      if (cur && cur !== "—" && cur !== "...") continue; // 已有就不查
+      if (cur && cur !== "—" && cur !== "...") continue;
       const ensg = (ensgCell.textContent || "").trim();
       if (!ensg) continue;
-      geneCell.textContent = "..."; // 占位
+      geneCell.textContent = "...";
       const sym = await fetchSymbolForEnsg(ensg);
       geneCell.textContent = sym || "—";
     }
   }
 
-  // （可选）生成“带 Gene 列”的 CSV 下载（前端生成）
   function mountDownloadCSVWithGene(card, filename){
     try {
       const rows = Array.from(card.querySelectorAll("tbody tr")).map(tr=>{
@@ -495,9 +484,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         };
       });
       const headers = ["rank","ensembl_gene_id","symbol","score"];
-      const csv = [headers.join(",")].concat(
-        rows.map(r => [r.rank, r.ensg, r.gene, r.score].join(","))
-      ).join("\n");
+      const csv = [headers.join(","), ...rows.map(r => [r.rank, r.ensg, r.gene, r.score].join(","))].join("\n");
       const url = URL.createObjectURL(new Blob([csv], {type:"text/csv"}));
       const a = document.createElement("a");
       a.className = "btn";
@@ -511,13 +498,11 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
-  // Part3 renderer: results table + CSV, draw ACC–F1 into the existing card (#dl-chart-scatter)
   function renderDLResultsLocal(container, rows){
     if (!container) return;
 
     const fmt = (x) => (x==null || Number.isNaN(x)) ? "—" : (typeof x==="number" ? x.toFixed(4) : x);
 
-    // 清理 #dl-output 里旧版重复图
     const outHost = document.getElementById("dl-output");
     if (outHost) {
       const dups = outHost.querySelectorAll("#dl-chart-scatter");
@@ -538,14 +523,14 @@ window.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
-    // 结果表 + CSV
-    const headers = ["project","omics","model","acc","f1w","f1m","n_train","n_test"];
+    const headers = ["project","omics","model","seed","acc","f1w","f1m","n_train","n_test"];
     const thead = `<thead><tr>${headers.map(h=>`<th>${h}</th>`).join("")}</tr></thead>`;
     const tbody = rows.map(r => `
       <tr>
         <td>${r.project}</td>
         <td>${r.omics}</td>
         <td>${r.model}</td>
+        <td>${r.seed ?? ""}</td>
         <td>${fmt(r.acc)}</td>
         <td>${fmt(r.f1w)}</td>
         <td>${fmt(r.f1m)}</td>
@@ -564,7 +549,6 @@ window.addEventListener("DOMContentLoaded", async () => {
       <table class="table">${thead}<tbody>${tbody}</tbody></table>
     `;
 
-    // 在 Part3 顶部占位卡片里画散点
     const div = document.getElementById("dl-chart-scatter");
     if (div && typeof Plotly !== "undefined") {
       const models = [...new Set(rows.map(r => r.model))];
@@ -591,7 +575,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
-  // ---------- grab UI ----------
   const kind = $("dl-kind");
   const nameI = $("dl-name");
   const inDim = $("dl-input-dim");
@@ -609,7 +592,6 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   if (!btn || !kind) { console.warn("[Part3] UI not found, skip."); return; }
 
-  // 输入维数/类别自动决定 → 只做提示
   if (inDim) {
     inDim.readOnly = true;
     inDim.placeholder = "auto (varies by combo)";
@@ -684,6 +666,14 @@ window.addEventListener("DOMContentLoaded", async () => {
     bar.title = `${cur}/${tot}`;
   }
 
+  function parseSeeds(raw){
+    const s = String(raw ?? "").trim();
+    if (!s) return null;
+    const parts = s.replace(/，/g, ',').replace(/；/g, ';').split(/[，,;；\s]+/).map(x=>x.trim()).filter(Boolean);
+    const seeds = parts.map(x=>parseInt(x, 10)).filter(x=>Number.isFinite(x));
+    return seeds.length ? Array.from(new Set(seeds)) : null;
+  }
+
   btn.onclick = async ()=>{
     btn.disabled = true; status.textContent = "Submitting..."; out.textContent = ""; setProgress(0,100);
     try{
@@ -696,12 +686,20 @@ window.addEventListener("DOMContentLoaded", async () => {
       const bs = parseInt(gSafeVal("dl-tr-bs","64"));
       const epochs = parseInt(gSafeVal("dl-tr-epochs","20"));
 
+      const seeds = parseSeeds(gSafeVal("dl-seeds", ""));
+      const deterministic = !!$("dl-deterministic")?.checked;
+
+      // Biomarker top-k
+      let biomarkerTopK = parseInt(gSafeVal("dl-biomarker-topk", "50"), 10);
+      if (!Number.isFinite(biomarkerTopK) || biomarkerTopK < 1) biomarkerTopK = 50;
+      if (biomarkerTopK > 10000) biomarkerTopK = 10000;
+
       const base = {
         name: gSafeVal("dl-name","MyDLRun") || "MyDLRun",
         kind: gSafeVal("dl-kind","simple_mlp") || "simple_mlp",
         input_dim: 0,
         num_classes: 0,
-        seed: 42
+        seed: (seeds && seeds.length ? seeds[0] : 42)
       };
       let model = {};
       if (base.kind === "simple_mlp") {
@@ -732,7 +730,10 @@ window.addEventListener("DOMContentLoaded", async () => {
         train: { lr, weight_decay: wd, batch_size: bs, epochs },
         dataset_id: datasetId,
         dataset_root_key: datasetRoot,
-        omics_combos: combos.length ? combos : undefined
+        omics_combos: combos.length ? combos : undefined,
+        biomarker_topk: biomarkerTopK,
+        seeds: seeds || undefined,
+        deterministic
       };
 
       const data = await jpost(`/model/train`, payload);
@@ -744,8 +745,13 @@ window.addEventListener("DOMContentLoaded", async () => {
           const cur = d.epoch || 0;
           const tot = d.epochs || epochs || 100;
           setProgress(cur, tot);
+
           const accTxt = (d?.metrics?.val_acc != null && d.metrics.val_acc.toFixed) ? d.metrics.val_acc.toFixed(4) : d?.metrics?.val_acc;
-          status.textContent = `Epoch ${cur}/${tot}  val_acc=${accTxt}`;
+          const m = d?.metrics || {};
+          const trTxt = (m.train_loss != null && m.train_loss.toFixed) ? m.train_loss.toFixed(4) : m.train_loss;
+          const vlTxt = (m.val_loss != null && m.val_loss.toFixed) ? m.val_loss.toFixed(4) : m.val_loss;
+          status.textContent = `Epoch ${cur}/${tot}  train_loss=${trTxt}  val_loss=${vlTxt}  val_acc=${accTxt}`;
+
           setTimeout(poll, 800);
         } else if (d.status === "succeeded") {
           const tot = d.epochs || epochs || 100;
@@ -753,17 +759,30 @@ window.addEventListener("DOMContentLoaded", async () => {
           const bestTxt = (d?.metrics?.best_val_acc != null && d.metrics.best_val_acc.toFixed) ? d.metrics.best_val_acc.toFixed(4) : d?.metrics?.best_val_acc;
           status.textContent = `Done. best_val_acc=${bestTxt}`;
 
-          if (inDim) inDim.value = "auto (see table)";
-          if (nClasses) nClasses.value = "auto (from labels)";
-
           out.innerHTML = "";
 
           const summary = document.createElement("div");
           out.appendChild(summary);
-          // 小工具：本地格式化
           const fmt2 = (x) => (x==null || Number.isNaN(x)) ? "—" : (typeof x==="number" ? x.toFixed(6) : x);
 
-          // 概要
+// ---- ROC/AUC summary (minimal, from backend) ----
+const roc = d.roc || null;
+const rocErr = d.roc_error || null;
+
+let rocSummary = "—";
+if (roc) {
+  if (roc.mode === "binary" && roc.auc != null) {
+    rocSummary = `AUC=${Number(roc.auc).toFixed(3)} (binary)`;
+  } else if (roc.note) {
+    rocSummary = String(roc.note);
+  } else {
+    rocSummary = `mode=${roc.mode ?? "unknown"}`;
+  }
+}
+if (rocErr) {
+  rocSummary += ` | roc_error=${rocErr}`;
+}
+
           mountTable(summary, [
             ["Dataset", datasetId],
             ["Model", model.kind],
@@ -771,10 +790,114 @@ window.addEventListener("DOMContentLoaded", async () => {
             ["Batch size", bs],
             ["Epochs (per combo)", epochs],
             ["Selected omics combos", (d.selected_omics && d.selected_omics.length) ? d.selected_omics.join(", ") : "-"],
-            ["Best val acc (overall)", (d.metrics.best_val_acc*100).toFixed(2) + "%"]
+            ["Best val acc (overall)", (d.metrics.best_val_acc*100).toFixed(2) + "%"],
+            ["ROC/AUC", rocSummary]
           ]);
 
-          // 表格 + 散点
+          // NEW: Loss curves (train vs val)
+          const curves = Array.isArray(d.curves) ? d.curves : [];
+          const lossCard = document.createElement("div");
+          lossCard.className = "card";
+          lossCard.style.marginTop = "12px";
+          lossCard.style.padding = "8px 10px";
+          lossCard.innerHTML = `
+            <div style="font-weight:600;margin-bottom:6px">Loss curves (train vs val)</div>
+            <div id="dl-loss-plot" style="height:320px"></div>
+          `;
+          out.appendChild(lossCard);
+
+          const plotDiv = lossCard.querySelector("#dl-loss-plot");
+          if (!curves.length) {
+            plotDiv.innerHTML = `<div class="muted">No loss curves returned.</div>`;
+          } else if (typeof Plotly === "undefined") {
+            plotDiv.innerHTML = `<div class="muted">Plotly not found.</div>`;
+          } else {
+            const traces = [];
+            for (const c of curves) {
+              const tag = `${c.combo ?? "-"} / seed ${c.seed ?? "-"}`;
+              traces.push({
+                type: "scatter",
+                mode: "lines",
+                name: `train ${tag}`,
+                x: c.epochs,
+                y: c.train_loss,
+                hovertemplate: "epoch=%{x}<br>train_loss=%{y:.4f}<extra></extra>",
+              });
+              traces.push({
+                type: "scatter",
+                mode: "lines",
+                name: `val ${tag}`,
+                x: c.epochs,
+                y: c.val_loss,
+                hovertemplate: "epoch=%{x}<br>val_loss=%{y:.4f}<extra></extra>",
+              });
+            }
+
+            Plotly.newPlot(plotDiv, traces, {
+              margin: { t: 10, r: 10, b: 40, l: 55 },
+              xaxis: { title: "Epoch" },
+              yaxis: { title: "Loss" },
+              legend: { orientation: "h", y: -0.25 },
+              paper_bgcolor: "#0f141a",
+              plot_bgcolor: "#0f141a",
+              font: { color: "#e6edf3" }
+            }, { displayModeBar: false, responsive: true });
+          }
+
+          
+          // ---- ROC curve plot (binary only) ----
+          if (roc && roc.mode === "binary" && Array.isArray(roc.curves) && roc.curves.length && typeof Plotly !== "undefined") {
+            const c0 = roc.curves[0] || {};
+            const rocCard = document.createElement("div");
+            rocCard.className = "card";
+            rocCard.style.marginTop = "12px";
+            rocCard.style.padding = "8px 10px";
+            rocCard.style.position = "relative";
+            rocCard.style.overflow = "hidden";
+            rocCard.innerHTML = `
+              <div style="font-weight:600;margin-bottom:6px">ROC curve (binary)</div>
+              <div class="muted" style="font-size:12px;margin-bottom:6px">
+                combo=${roc.combo ?? "-"} · seed=${roc.seed ?? "-"} · AUC=${(roc.auc ?? 0).toFixed(3)}
+              </div>
+              <div class="dl-roc-plot" style="height:360px; width:100%"></div>
+            `;
+            out.appendChild(rocCard);
+
+            const divRoc = rocCard.querySelector(".dl-roc-plot");
+            const tracesRoc = [
+              {
+                type: "scatter",
+                mode: "lines",
+                name: `ROC (AUC=${(c0.auc ?? roc.auc ?? 0).toFixed(3)})`,
+                x: c0.fpr || [],
+                y: c0.tpr || [],
+                hovertemplate: "FPR=%{x:.3f}<br>TPR=%{y:.3f}<extra></extra>",
+              },
+              {
+                type: "scatter",
+                mode: "lines",
+                name: "chance",
+                x: [0, 1],
+                y: [0, 1],
+                hoverinfo: "skip",
+                line: { dash: "dot" }
+              }
+            ];
+
+            Plotly.newPlot(divRoc, tracesRoc, {
+              margin: { t: 10, r: 10, b: 45, l: 55 },
+              xaxis: { title: "False Positive Rate", range: [0, 1] },
+              yaxis: { title: "True Positive Rate", range: [0, 1] },
+              legend: { orientation: "h", y: -0.25 },
+              paper_bgcolor: "#0f141a",
+              plot_bgcolor: "#0f141a",
+              font: { color: "#e6edf3" }
+            }, { displayModeBar: false, responsive: true });
+
+            setTimeout(() => { try { Plotly.Plots.resize(divRoc); } catch(e){} }, 80);
+          }
+
+// 表格 + 散点
           if (Array.isArray(d.rows) && d.rows.length) {
             const tableBox = document.createElement("div");
             tableBox.style.marginTop = "12px";
@@ -782,7 +905,7 @@ window.addEventListener("DOMContentLoaded", async () => {
             renderDLResultsLocal(tableBox, d.rows);
           }
 
-          // === Biomarkers (自动映射 Gene 列) ===
+          // biomarkers（你原来的逻辑保持不变）
           const bmList = Array.isArray(d.biomarkers) ? d.biomarkers : [];
           const sec = document.createElement("div");
           sec.style.marginTop = "14px";
@@ -806,30 +929,102 @@ window.addEventListener("DOMContentLoaded", async () => {
               header.style.justifyContent = "space-between";
               header.style.alignItems = "center";
               header.style.marginBottom = "6px";
+
+              const kShown = (bm.top_k ?? bm.topk ?? bm.k ?? biomarkerTopK ?? 50);
+              const bmRows = (bm.top || bm.topk || bm.top50 || []);
+
               header.innerHTML = `
-                <div style="font-weight:600">Top 50 mRNA biomarkers (combo: ${bm.combo ?? "-"})</div>
+                <div style="font-weight:600">Top ${kShown} mRNA biomarkers (combo: ${bm.combo ?? "-"}, seed: ${bm.seed ?? "-"})</div>
                 <div class="muted" style="font-size:12px">Gene names via MyGene.info</div>
               `;
               card.appendChild(header);
 
               const tbl = document.createElement("table");
               tbl.className = "table";
-              const rowsHtml = (bm.top50 || []).map(r =>
+
+              const rowsHtml = bmRows.map(r =>
                 `<tr><td>${r.rank}</td><td><code>${r.feature}</code></td><td>${r.gene ?? "—"}</td><td>${fmt2(r.score)}</td></tr>`
               ).join("");
+
               tbl.innerHTML = `
                 <thead><tr><th>rank</th><th>ENSG</th><th>Gene</th><th>score</th></tr></thead>
                 <tbody>${rowsHtml || `<tr><td colspan="4" class="muted">No mRNA slice for this combo</td></tr>`}</tbody>
               `;
               card.appendChild(tbl);
 
-              // 右上角下载按钮（带 Gene 列，前端生成）
+              // NEW: PCA scatter (biomarker-only, colored by cluster)
+
+
+
+              if (bm.pca && Array.isArray(bm.pca.points) && bm.pca.points.length && typeof Plotly !== "undefined") {
+                const plotCard = document.createElement("div");
+                plotCard.className = "dl-pca-card";              // 方便 CSS 控制
+                plotCard.style.marginTop = "12px";
+                plotCard.style.padding = "8px 10px";
+                plotCard.style.border = "1px solid var(--border)";
+                plotCard.style.borderRadius = "12px";
+                plotCard.style.background = "rgba(255,255,255,0.02)";
+                plotCard.style.position = "relative";           // 防止被父级绝对定位影响
+                plotCard.style.overflow = "hidden";             // 防止溢出压到表格
+                plotCard.style.clear = "both";                  // 防止 float 影响（很常见的重叠原因）
+
+                const evr0 = (bm.pca.explained_variance_ratio?.[0] ?? 0);
+                const evr1 = (bm.pca.explained_variance_ratio?.[1] ?? 0);
+
+                plotCard.innerHTML = `
+                  <div class="muted" style="font-size:12px;margin:4px 0 8px 0">
+                    PCA using only Top-${bm.top_k ?? biomarkerTopK ?? 50} biomarkers ·
+                    EVR = ${evr0.toFixed(3)}, ${evr1.toFixed(3)} · KMeans K=${bm.pca.kmeans_k ?? "—"}
+                  </div>
+                  <div class="dl-pca-plot"></div>
+                `;
+
+                card.appendChild(plotCard);
+
+                const div = plotCard.querySelector(".dl-pca-plot");
+
+                // ✅ 关键：给 Plotly 容器明确高度/宽度，确保它占位
+                div.style.width = "100%";
+                div.style.height = "360px";      // 你也可以 400px
+                div.style.minHeight = "360px";
+
+                const pts = bm.pca.points;
+                const clusters = [...new Set(pts.map(p => p.cluster))].sort((a,b)=>a-b);
+
+                const traces = clusters.map(c => {
+                  const sub = pts.filter(p => p.cluster === c);
+                  return {
+                    type: "scatter",
+                    mode: "markers",
+                    name: `cluster ${c}`,
+                    x: sub.map(p => p.pc1),
+                    y: sub.map(p => p.pc2),
+                    text: sub.map(p => `${p.pid} | ${p.label}`),
+                    hovertemplate: "PC1=%{x:.3f}<br>PC2=%{y:.3f}<br>%{text}<extra></extra>",
+                    marker: { size: 9, line: { width: 1, color: "#111" } }
+                  };
+                });
+
+                Plotly.newPlot(div, traces, {
+                  margin: { t: 10, r: 10, b: 50, l: 55 },
+                  xaxis: { title: "PC1" },
+                  yaxis: { title: "PC2" },
+                  legend: { orientation: "h", y: -0.28 },
+                  paper_bgcolor: "#0f141a",
+                  plot_bgcolor: "#0f141a",
+                  font: { color: "#e6edf3" }
+                }, { displayModeBar: false, responsive: true });
+
+                // ✅ 关键：Plotly 在 hidden/未完成布局时会算错高度，强制 resize 一次
+                setTimeout(() => { try { Plotly.Plots.resize(div); } catch(e){} }, 60);
+              }
+
               const btnRow = document.createElement("div");
               btnRow.style.display = "flex";
               btnRow.style.justifyContent = "flex-end";
               btnRow.style.gap = "8px";
               btnRow.style.marginTop = "6px";
-              const dn = mountDownloadCSVWithGene(card, `biomarkers_${bm.combo || "combo"}_with_gene.csv`);
+              const dn = mountDownloadCSVWithGene(card, `biomarkers_${bm.combo || "combo"}_seed${bm.seed ?? "NA"}_with_gene.csv`);
               if (dn) btnRow.appendChild(dn);
               if (bm.csv) {
                 const aRaw = document.createElement("a");
@@ -843,11 +1038,10 @@ window.addEventListener("DOMContentLoaded", async () => {
 
               sec.appendChild(card);
 
-              // 异步填充 Gene 列（仅缺失项），完成后重建“with gene”CSV按钮（以确保最新）
               populateGenesForCard(card).then(()=>{
                 const old = btnRow.querySelector('a[download$="_with_gene.csv"]');
                 if (old) old.remove();
-                const dn2 = mountDownloadCSVWithGene(card, `biomarkers_${bm.combo || "combo"}_with_gene.csv`);
+                const dn2 = mountDownloadCSVWithGene(card, `biomarkers_${bm.combo || "combo"}_seed${bm.seed ?? "NA"}_with_gene.csv`);
                 if (dn2) btnRow.prepend(dn2);
               });
             }
@@ -872,6 +1066,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   console.log("[OK] Part3 ready (auto ENSG→Gene mapping)");
 })();
+
 
 /* =========================
    Part 4 · Consensus Biomarkers (frontend-only, sorted by frequency)

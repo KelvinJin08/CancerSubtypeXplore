@@ -1,0 +1,38 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Logs & temp
+*.log
+*.tmp
+
+# Git
+.git/
+.gitignore
+
+# Virtualenv
+.venv/
+venv/
+env/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large outputs / checkpoints / datasets (keep image small)
+checkpoints/
+checkpoint/
+outputs/
+runs/
+logs/
+data/
+datasets/
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.npz

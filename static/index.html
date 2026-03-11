@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Multi-Omics Cancer Subtyping — Dataset & ML Runner</title>
   <link rel="stylesheet" href="./style.css" />
-  <!-- Plotly for charts -->
   <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
 </head>
 <body>
@@ -35,18 +34,18 @@
       <div class="callout">
         <h3>Folder structure (example)</h3>
         <pre>../&lt;TCGA-PROJECT&gt;/
-├─ 1_tr.csv         # mRNA train matrix (samples × features)
-├─ 1_te.csv         # mRNA val/test matrix
-├─ 1_featname.csv   # mRNA feature names
-├─ 2_tr.csv         # DNA-meth train
+├─ 1_tr.csv
+├─ 1_te.csv
+├─ 1_featname.csv
+├─ 2_tr.csv
 ├─ 2_te.csv
 ├─ 2_featname.csv
-├─ 3_tr.csv         # miRNA train
+├─ 3_tr.csv
 ├─ 3_te.csv
 ├─ 3_featname.csv
 ├─ labels_tr.csv
 ├─ labels_te.csv
-└─ README.md        # subtype mapping, stats, original TCGA references</pre>
+└─ README.md</pre>
       </div>
 
       <div class="callout">
@@ -66,7 +65,6 @@
     <p>Unified feature sizes (after reduction): <strong>mRNA 1000</strong> · <strong>DNA-meth 1000</strong> · <strong>miRNA 500</strong></p>
   </section>
 
-  <!-- Part 1: Curated table -->
   <section class="card">
     <h2 class="section-title">Curated TCGA projects</h2>
     <p class="section-subtitle">
@@ -112,13 +110,9 @@
       Run ML
     </button>
 
-
     <span id="run-status" style="margin-left:8px;color:#9fb0c0"></span>
-
-    <!-- Table -->
     <div id="ml-results" style="margin-top:16px"></div>
 
-    <!-- Only scatter -->
     <div id="ml-charts" class="charts">
       <div class="chart-card">
         <div class="chart-toolbar">
@@ -131,168 +125,147 @@
     </div>
   </section>
 
-
-
-  <!-- Part 3: Design your deep learning model -->
+  <!-- Part 3 -->
   <section class="card" id="part3">
-  <h2>Part 3 · Design your deep learning model</h2>
-  <p class="muted">Pick a model type and set parameters, then start training.</p>
+    <h2>Part 3 · Design your deep learning model</h2>
+    <p class="muted">Pick a model type and set parameters, then start training.</p>
 
-  <div class="grid cols-2">
-    <label class="field">
-      <div class="label">Model type</div>
-      <select id="dl-kind">
-        <option value="linear">Simple linear (baseline)</option>
-        <option value="simple_mlp">Simple neural network (MLP)</option>
-        <option value="attention">Attention model</option>
-      </select>
-    </label>
-
-    <label class="field">
-      <div class="label">Dataset (synced with Part 2)</div>
-      <select id="dl-dataset"></select>
-      <small class="muted">Changing here also updates Part 2 “Project”.</small>
-    </label>
-
-    <label class="field">
-      <div class="label">Run name</div>
-      <input id="dl-name" placeholder="MyDLRun" value="MyDLRun" />
-    </label>
-
-
-
-  </div>
-
-  <!-- MLP panel -->
-  <div id="dl-panel-mlp" class="grid cols-2">
-    <label class="field">
-      <div class="label">Hidden layers (comma-separated)</div>
-      <input id="dl-mlp-hidden" value="256,128,64" />
-    </label>
-    <label class="field">
-      <div class="label">Dropout</div>
-      <input id="dl-mlp-dropout" type="number" step="0.05" value="0.2" />
-    </label>
-    <label class="field">
-      <div class="label">Activation</div>
-      <select id="dl-mlp-act">
-        <option value="relu">ReLU</option>
-        <option value="gelu">GELU</option>
-        <option value="elu">ELU</option>
-        <option value="leaky_relu">LeakyReLU</option>
-      </select>
-    </label>
-    <label class="field">
-      <div class="label">BatchNorm</div>
-      <input id="dl-mlp-bn" type="checkbox" checked />
-    </label>
-  </div>
-
-  <!-- Attention panel -->
-  <div id="dl-panel-att" class="grid cols-2" style="display:none">
-    <label class="field"><div class="label">d_model</div><input id="dl-att-dmodel" type="number" value="32" /></label>
-    <label class="field"><div class="label">n_heads</div><input id="dl-att-heads" type="number" value="2" /></label>
-    <label class="field"><div class="label">n_layers</div><input id="dl-att-layers" type="number" value="2" /></label>
-    <label class="field"><div class="label">ff_multiplier</div><input id="dl-att-ff" type="number" value="2" /></label>
-    <label class="field"><div class="label">dropout</div><input id="dl-att-dropout" type="number" step="0.05" value="0.1" /></label>
-  </div>
-
-  <h3>Training params</h3>
-  <div class="grid cols-2">
-    <label class="field"><div class="label">Learning rate</div><input id="dl-tr-lr" type="number" step="0.0001" value="0.001" /></label>
-    <label class="field"><div class="label">Weight decay</div><input id="dl-tr-wd" type="number" step="0.00001" value="0.0001" /></label>
-    <label class="field"><div class="label">Batch size</div><input id="dl-tr-bs" type="number" value="64" /></label>
-    <label class="field"><div class="label">Epochs</div><input id="dl-tr-epochs" type="number" value="200" /></label>
-  </div>
-
-  <div class="actions">
-
-    <button id="btn-dl-train" type="button" class="btn"
-      style="font-size:16px;font-weight:700;background:#fff;color:#111827;border:2px solid #e5e7eb;padding:8px 16px;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.15);">
-      Run DL
-    </button>
-
-    <span id="dl-status" class="muted"></span>
-  </div>
-
-  <!-- Progress bar -->
-  <div class="progress" id="dl-progressbar">
-    <div id="dl-progress" class="bar" style="width:0%"></div>
-  </div>
-
-  <!-- Part 3 chart placeholder (shows even before running) -->
-<div class="card" id="dl-chart-card-p3" style="margin-top:14px;padding:8px 10px 10px 10px">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-    <div style="font-weight:600">ACC vs F1-macro</div>
-  </div>
-  <!-- JS will draw here after training -->
-  <div id="dl-chart-scatter" style="height:360px"></div>
-</div>
-
-<!-- Part 3 results (summary + table will render here) -->
-<div id="dl-output" style="margin-top:12px"></div>
-
-
-
-
-</section>
-
-  <!-- ============== Part 4 · Consensus Biomarkers ============== -->
-  <section id="part4" class="section" style="margin-top:20px">
-  <h2>Part 4 · Consensus Biomarkers</h2>
-
-  <div class="card" style="padding:10px 12px">
-    <div style="display:flex; gap:8px; align-items:center; flex-wrap: wrap;">
-      <input id="p4-file" type="file" accept=".csv" multiple class="p4-file-hidden">
-      <label for="p4-file" id="p4-file-label" class="btn">Choose files</label>
-      <span id="p4-file-hint" class="muted">No files selected</span>
-      <div class="muted">Upload ≥ 2 biomarker CSVs (columns like: rank, feature/ensembl_gene_id, gene, score)</div>
-    </div>
-
-    <div style="display:flex; gap:12px; margin-top:8px; flex-wrap:wrap;">
-      <label>Top-k
-        <input id="p4-topk" type="number" min="1" max="1000" value="50" style="width:80px">
-      </label>
-
-      <label>Consensus method
-        <select id="p4-method">
-          <option value="intersect">Strict intersection</option>
-          <option value="freq">Frequency ≥ m</option>
-          <option value="avg_rank" selected>Average rank</option>
-          <option value="avg_z">Average z-score</option>
+    <div class="grid cols-2">
+      <label class="field">
+        <div class="label">Model type</div>
+        <select id="dl-kind">
+          <option value="linear">Simple linear (baseline)</option>
+          <option value="simple_mlp">Simple neural network (MLP)</option>
+          <option value="attention">Attention model</option>
         </select>
       </label>
 
-      <label id="p4-m-wrap">m
-        <input id="p4-m" type="number" min="1" value="2" style="width:70px">
+      <label class="field">
+        <div class="label">Dataset (synced with Part 2)</div>
+        <select id="dl-dataset"></select>
+        <small class="muted">Changing here also updates Part 2 “Project”.</small>
       </label>
 
-      <button id="p4-run" type="button" class="btn"
-      style="font-size:16px;font-weight:700;background:#fff;color:#111827;border:2px solid #e5e7eb;padding:8px 16px;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.15);">
-      Compute consensus
+      <label class="field">
+        <div class="label">Run name</div>
+        <input id="dl-name" placeholder="MyDLRun" value="MyDLRun" />
+      </label>
+    </div>
+
+    <div id="dl-panel-mlp" class="grid cols-2">
+      <label class="field">
+        <div class="label">Hidden layers (comma-separated)</div>
+        <input id="dl-mlp-hidden" value="256,128,64" />
+      </label>
+      <label class="field">
+        <div class="label">Dropout</div>
+        <input id="dl-mlp-dropout" type="number" step="0.05" value="0.2" />
+      </label>
+      <label class="field">
+        <div class="label">Activation</div>
+        <select id="dl-mlp-act">
+          <option value="relu">ReLU</option>
+          <option value="gelu">GELU</option>
+          <option value="elu">ELU</option>
+          <option value="leaky_relu">LeakyReLU</option>
+        </select>
+      </label>
+      <label class="field">
+        <div class="label">BatchNorm</div>
+        <input id="dl-mlp-bn" type="checkbox" checked />
+      </label>
+    </div>
+
+    <div id="dl-panel-att" class="grid cols-2" style="display:none">
+      <label class="field"><div class="label">d_model</div><input id="dl-att-dmodel" type="number" value="32" /></label>
+      <label class="field"><div class="label">n_heads</div><input id="dl-att-heads" type="number" value="2" /></label>
+      <label class="field"><div class="label">n_layers</div><input id="dl-att-layers" type="number" value="2" /></label>
+      <label class="field"><div class="label">ff_multiplier</div><input id="dl-att-ff" type="number" value="2" /></label>
+      <label class="field"><div class="label">dropout</div><input id="dl-att-dropout" type="number" step="0.05" value="0.1" /></label>
+    </div>
+
+    <h3>Training params</h3>
+    <div class="grid cols-2">
+      <label class="field"><div class="label">Learning rate</div><input id="dl-tr-lr" type="number" step="0.0001" value="0.001" /></label>
+      <label class="field"><div class="label">Weight decay</div><input id="dl-tr-wd" type="number" step="0.00001" value="0.0001" /></label>
+      <label class="field"><div class="label">Batch size</div><input id="dl-tr-bs" type="number" value="64" /></label>
+      <label class="field"><div class="label">Epochs</div><input id="dl-tr-epochs" type="number" value="200" /></label>
+
+      <label class="field">
+        <div class="label">Biomarker Top-k</div>
+        <input id="dl-biomarker-topk" type="number" min="1" max="1000" value="50" />
+        <small class="muted">How many top mRNA biomarkers to export (default: 50).</small>
+      </label>
+
+      <label class="field">
+        <div class="label">Random seeds (comma-separated)</div>
+        <input id="dl-seeds" placeholder="e.g., 68,2026" value="68,2026" />
+        <small class="muted">Leave empty to run a single seed (uses model seed / default).</small>
+      </label>
+      <label class="field">
+        <div class="label">Deterministic (reproducible)</div>
+        <input id="dl-deterministic" type="checkbox" checked />
+        <small class="muted">May be slightly slower on GPU.</small>
+      </label>
+
+
+    </div>
+
+    <div class="actions">
+      <button id="btn-dl-train" type="button" class="btn"
+        style="font-size:16px;font-weight:700;background:#fff;color:#111827;border:2px solid #e5e7eb;padding:8px 16px;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.15);">
+        Run DL
       </button>
-
-      <span id="p4-status" class="muted"></span>
+      <span id="dl-status" class="muted"></span>
     </div>
-  </div>
 
-  <div class="card" style="margin-top:10px; padding:8px 10px 10px;">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-      <div style="font-weight:600">Consensus summary</div>
-      <div id="p4-downloads"></div>
+    <div class="progress" id="dl-progressbar">
+      <div id="dl-progress" class="bar" style="width:0%"></div>
     </div>
-    <div id="p4-summary"></div>
-    <div id="p4-chart" style="height:260px; margin-top:8px;"></div>
-  </div>
 
-  <div id="p4-table" style="margin-top:12px;"></div>
-</section>
+    <div class="card" id="dl-chart-card-p3" style="margin-top:14px;padding:8px 10px 10px 10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <div style="font-weight:600">ACC vs F1-macro</div>
+      </div>
+      <div id="dl-chart-scatter" style="height:360px"></div>
+    </div>
 
+    <div id="dl-output" style="margin-top:12px"></div>
+  </section>
 
-  </main>
+  <!-- Part 4 -->
+  <section id="part4" class="section" style="margin-top:20px">
+    <h2>Part 4 · Consensus Biomarkers</h2>
 
-  <!-- 更新缓存版本号 -->
-  <script src="./script.js?v=20251015" defer></script>
+    <div class="card" style="padding:10px 12px">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap: wrap;">
+        <input id="p4-file" type="file" accept=".csv" multiple class="p4-file-hidden">
+        <label for="p4-file" id="p4-file-btn" class="btn">Select CSV files</label>
+        <span id="p4-file-name" class="muted">No files selected.</span>
+
+        <label class="field" style="min-width:170px;margin:0">
+          <div class="label">Top-k per file</div>
+          <input id="p4-topk" type="number" value="50" min="1" max="1000">
+        </label>
+
+        <label class="field" style="min-width:170px;margin:0">
+          <div class="label">Output top-k</div>
+          <input id="p4-outk" type="number" value="50" min="1" max="5000">
+        </label>
+
+        <button id="p4-run" class="btn">Run consensus</button>
+        <span id="p4-status" class="muted"></span>
+      </div>
+
+      <div id="p4-preview" style="margin-top:10px"></div>
+      <div id="p4-downloads" style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;"></div>
+      <div id="p4-table" style="margin-top:10px"></div>
+    </div>
+  </section>
+
+</main>
+
+<!-- 关键：改版本号，避免浏览器继续用旧 JS -->
+<script src="./script.js?v=20260305_2" defer></script>
 </body>
 </html>
-

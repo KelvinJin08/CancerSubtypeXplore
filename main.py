@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pandas as pd
 import numpy as np
+# NEW: PCA + clustering for biomarker-only visualization
+from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
@@ -16,8 +19,36 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.naive_bayes import GaussianNB
 from sklearn.metrics import accuracy_score, f1_score
-
+from sklearn.metrics import roc_curve, auc
 from config import DATASET_ROOTS, OMICS_PREFIX, DEFAULT_PROJECTS_VAL
+
+import os
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # for CUDA >=10.2 deterministic cuBLAS
+import torch, platform
+print("torch:", torch.__version__, "cuda?", torch.cuda.is_available(), "cuda_ver:", torch.version.cuda)
+if torch.cuda.is_available():
+    print("gpu:", torch.cuda.get_device_name(0), "count:", torch.cuda.device_count())
+print("python:", platform.python_version())
+
+# ==== 静态托管前端（提前定义，避免训练里引用时报 NameError） ====================
+STATIC_DIR = Path(__file__).parent / "static"
+
+def _pick_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+_DEVICE = _pick_device()
+
+# 小优化：矩阵加速 & cudnn 提速
+try:
+    torch.set_float32_matmul_precision("high")
+except Exception:
+    pass
+if _DEVICE.type == "cuda":
+    torch.backends.cudnn.benchmark = True
 
 # ==== App & CORS =============================================================
 app = FastAPI(title="Cancer ML API")
@@ -30,6 +61,23 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ——可选：暴露一个设备检查端点——
+@app.get("/device")
+def device_info():
+    info = {
+        "torch_version": torch.__version__,
+        "device": str(_DEVICE),
+        "cuda_available": bool(torch.cuda.is_available()),
+        "mps_available": bool(getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available()),
+    }
+    if torch.cuda.is_available():
+        info.update({
+            "cuda_device_name": torch.cuda.get_device_name(0),
+            "cuda_device_count": torch.cuda.device_count(),
+        })
+    return info
+
 
 # ==== Part 2: 经典 ML =======================================================
 # —— 模型池 ——
@@ -70,7 +118,6 @@ def list_projects_by_root(root_key: str) -> List[str]:
         raise HTTPException(status_code=400, detail=f"Unknown dataset root: {root_key}")
     if not root.exists():
         raise HTTPException(status_code=404, detail=f"Dataset root not found: {root}")
-    # 只返回文件夹名
     return sorted([p.name for p in root.iterdir() if p.is_dir()])
 
 def load_data(project_dir: Path, omic_code: str):
@@ -125,7 +172,6 @@ def run_ml(req: RunRequest):
     if req.dataset_root_key not in DATASET_ROOTS:
         raise HTTPException(status_code=400, detail=f"Unknown dataset root key: {req.dataset_root_key}")
 
-    # 检查模型名
     for m in req.models:
         if m not in MODEL_POOL:
             raise HTTPException(status_code=400, detail=f"Unknown model: {m}")
@@ -147,7 +193,6 @@ def run_ml(req: RunRequest):
             x_tr = pd.concat(x_tr_parts, axis=1)
             x_te = pd.concat(x_te_parts, axis=1)
 
-            # 对齐
             common_tr = x_tr.index.intersection(y_tr.index)
             common_te = x_te.index.intersection(y_te.index)
             x_tr = x_tr.loc[common_tr]
@@ -155,7 +200,6 @@ def run_ml(req: RunRequest):
             x_te = x_te.loc[common_te]
             y_te_aligned = y_te.loc[common_te]
 
-            # 标准化
             scaler = StandardScaler()
             x_tr_scaled = scaler.fit_transform(x_tr)
             x_te_scaled = scaler.transform(x_te)
@@ -190,24 +234,14 @@ def health():
 
 
 # ==== Part 3: 深度学习（DL） =================================================
-# 说明：
-# - 按真实数据文件加载，不再使用占位的随机数据；
-# - 支持 linear / simple_mlp / attention；
-# - 训练遍历所选 omics 组合，返回完整结果表 rows；
-# - epoch/epochs 实时上报用于前端进度条。
-
-import uuid, json, hashlib
-from typing import Optional, List, Dict, Any, Union, Literal
-
-import torch
+import uuid, json
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset, random_split
+from torch.utils.data import DataLoader, TensorDataset
 
 from models_nn import build_model  # 与你的项目结构一致
 import numpy as _np
+import re
 
-
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 _JOBS_DL: Dict[str, Dict[str, Any]] = {}
 
 def _grad_importance_all_features(model: nn.Module, val_loader: DataLoader, device: torch.device) -> _np.ndarray:
@@ -232,7 +266,7 @@ def _grad_importance_all_features(model: nn.Module, val_loader: DataLoader, devi
             xb.grad.zero_()
         chosen.backward()
 
-        g = xb.grad.detach().abs().sum(dim=0)  # 按 batch 求和
+        g = xb.grad.detach().abs().sum(dim=0)
         feat_sum = g if feat_sum is None else (feat_sum + g)
         n_total += xb.size(0)
 
@@ -241,13 +275,8 @@ def _grad_importance_all_features(model: nn.Module, val_loader: DataLoader, devi
     imp = (feat_sum / max(n_total, 1)).detach().cpu().numpy()
     return imp
 
-
-import re  # 顶部若尚未引入
-
 def _parse_combo_str(combo: Optional[str]) -> List[str]:
-    """
-    兼容 '1+2'、'1,2'、'1 2'；空/ALL => ['1','2','3']。
-    """
+    """兼容 '1+2'、'1,2'、'1 2'；空/ALL => ['1','2','3']。"""
     if combo is None:
         return ["1", "2", "3"]
     s = str(combo).strip()
@@ -257,14 +286,11 @@ def _parse_combo_str(combo: Optional[str]) -> List[str]:
     codes = [p for p in parts if p in {"1", "2", "3"}]
     return codes or ["1", "2", "3"]
 
-
 def _load_combo_dataframe(project_dir: Path, combo: Optional[str]):
     """
-    读取一个 omics 组合（如 '1+2' 或 '1,2'）并与标签对齐。
-    返回 6 项：
+    读取一个 omics 组合并与标签对齐。
+    返回：
       x_tr_df, x_te_df, y_tr_s, y_te_s, mrna_slice, mrna_featnames
-        - mrna_slice: (start, end) 在拼接后的列索引范围；若不含 '1' 则为 None
-        - mrna_featnames: 从 1_featname.csv 读到的 ENSG 列表；若不存在则为空
     """
     codes = _parse_combo_str(combo)
     x_tr_parts, x_te_parts = [], []
@@ -277,7 +303,6 @@ def _load_combo_dataframe(project_dir: Path, combo: Optional[str]):
         tr = pd.read_csv(project_dir / f"{om}_tr.csv", index_col=0)
         te = pd.read_csv(project_dir / f"{om}_te.csv", index_col=0)
 
-        # 记录 mRNA 的列范围与 featname
         if om == "1":
             mrna_slice = (total_cols, total_cols + tr.shape[1])
             feat_path = project_dir / "1_featname.csv"
@@ -292,13 +317,11 @@ def _load_combo_dataframe(project_dir: Path, combo: Optional[str]):
     x_tr_df = pd.concat(x_tr_parts, axis=1)
     x_te_df = pd.concat(x_te_parts, axis=1)
 
-    # 标签
     y_tr = pd.read_csv(project_dir / "labels_tr.csv")
     y_te = pd.read_csv(project_dir / "labels_te.csv")
     y_tr_s = y_tr.drop_duplicates(subset="pid").set_index("pid").loc[:, "Label"]
     y_te_s = y_te.drop_duplicates(subset="pid").set_index("pid").loc[:, "Label"]
 
-    # 对齐
     common_tr = x_tr_df.index.intersection(y_tr_s.index)
     common_te = x_te_df.index.intersection(y_te_s.index)
     x_tr_df = x_tr_df.loc[common_tr]
@@ -308,19 +331,90 @@ def _load_combo_dataframe(project_dir: Path, combo: Optional[str]):
 
     return x_tr_df, x_te_df, y_tr_s, y_te_s, mrna_slice, mrna_featnames
 
-
-# ---------- PCA & 标准化 ----------
-def _pca2d(tensor_X: torch.Tensor, max_points: int = 300):
-    X = tensor_X.detach().cpu().float().numpy()[:max_points]
-    X = X - X.mean(axis=0, keepdims=True)
-    U, S, Vt = _np.linalg.svd(X, full_matrices=False)
-    Z = U[:, :2] * S[:2]
-    return Z  # [N',2]
-
 def _standardize_trainval(Xtr: torch.Tensor, Xv: torch.Tensor):
     mu = Xtr.mean(dim=0, keepdim=True)
     std = Xtr.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-6)
     return (Xtr - mu) / std, (Xv - mu) / std
+
+def _pca_kmeans_from_topk(
+    Xv: torch.Tensor,
+    mrna_slice: tuple,
+    top_indices_in_mrna: _np.ndarray,
+    pids: List[str],
+    labels: List[str],
+    kmeans_k: int,
+    random_state: int = 0,
+) -> Dict[str, Any]:
+    """
+    Use ONLY top-k mRNA biomarker features to compute PCA(2D) and KMeans clustering on validation set.
+
+    Args:
+      Xv: torch tensor [N, F_total] validation features (already aligned with pids/labels)
+      mrna_slice: (s,e) slice in concatenated feature space for mRNA
+      top_indices_in_mrna: indices within [0, e-s) chosen as top-k biomarkers
+      pids: sample ids for Xv rows
+      labels: subtype labels for Xv rows (string)
+      kmeans_k: number of clusters
+      random_state: for KMeans reproducibility
+    Returns:
+      dict with points + explained variance ratio
+    """
+    s, e = mrna_slice
+    if e <= s:
+        return {"points": [], "explained_variance_ratio": [0.0, 0.0], "kmeans_k": int(kmeans_k)}
+
+    # X_mrna: [N, mRNA_dim]
+    X_mrna = Xv[:, s:e].detach().cpu().numpy()
+    if X_mrna.size == 0:
+        return {"points": [], "explained_variance_ratio": [0.0, 0.0], "kmeans_k": int(kmeans_k)}
+
+    # select only top-k biomarker columns (within mRNA slice)
+    cols = top_indices_in_mrna.astype(int).tolist()
+    cols = [c for c in cols if 0 <= c < X_mrna.shape[1]]
+    if len(cols) < 2:
+        # PCA(2D) needs >=2 features (though sklearn can still run with 1, but it is not meaningful)
+        return {"points": [], "explained_variance_ratio": [0.0, 0.0], "kmeans_k": int(kmeans_k)}
+
+    X_sel = X_mrna[:, cols]  # [N, k]
+
+    # standardize per feature
+    scaler = StandardScaler()
+    X_sel = scaler.fit_transform(X_sel)
+
+    # PCA 2D
+    pca = PCA(n_components=2, random_state=random_state)
+    X_2d = pca.fit_transform(X_sel)
+    evr = pca.explained_variance_ratio_.tolist()
+    if len(evr) < 2:
+        evr = (evr + [0.0, 0.0])[:2]
+
+    # KMeans clustering
+    kk = int(max(2, min(kmeans_k, X_sel.shape[0])))  # at least 2 clusters; cannot exceed N
+    try:
+        km = KMeans(n_clusters=kk, random_state=random_state, n_init="auto")
+    except TypeError:
+        km = KMeans(n_clusters=kk, random_state=random_state, n_init=10)
+    cl = km.fit_predict(X_2d).astype(int).tolist()
+
+    # points
+    points = []
+    n = X_2d.shape[0]
+    for i in range(n):
+        points.append({
+            "pid": str(pids[i]) if i < len(pids) else str(i),
+            "label": str(labels[i]) if i < len(labels) else "—",
+            "cluster": int(cl[i]),
+            "pc1": float(X_2d[i, 0]),
+            "pc2": float(X_2d[i, 1]),
+        })
+
+    return {
+        "points": points,
+        "explained_variance_ratio": [float(evr[0]), float(evr[1])],
+        "kmeans_k": int(kk),
+        "n_samples": int(n),
+        "n_features": int(len(cols)),
+    }
 
 # ---------- Pydantic 配置 ----------
 class _BaseCfg(BaseModel):
@@ -356,96 +450,58 @@ class _TrainCfgDL(BaseModel):
     batch_size: int = 32
     epochs: int = 200
     balanced: bool = True
-    standardize: bool = True   # 默认做特征标准化（对齐 baseline）
+    standardize: bool = True
 
 class DLTrainRequest(BaseModel):
-    # 允许强类型或裸 dict（避免前端字段变动时 422）
     model: Union[AnyCfg, Dict[str, Any]]
     train: _TrainCfgDL
-    dataset_id: str                 # 例：TCGA-UCS
-    dataset_root_key: str = "val"   # 例：val / pretrain
-    omics_combos: Optional[List[str]] = None  # 例：["1","1+2","1+2+3"]
+    dataset_id: str
+    dataset_root_key: str = "val"
+    omics_combos: Optional[List[str]] = None
+
+    # NEW: how many top mRNA biomarkers to return/export
+    biomarker_topk: int = 50
+
+    # reproducibility
+    seeds: Optional[List[int]] = None
+    deterministic: bool = True
 
 @app.get("/model/kinds")
 def dl_kinds():
     return {"kinds": ["linear", "simple_mlp", "attention"]}
 
-import re  # ← 若顶部没有，请添加
-
-def _parse_combo_str(combo: Optional[str]) -> List[str]:
-    """
-    把组合字符串解析为代码列表，兼容 '1+2'、'1,2'、'1 2' 等写法。
-    为空或 'ALL' 时返回 ['1','2','3']。
-    """
-    if combo is None:
-        return ["1", "2", "3"]
-    s = str(combo).strip()
-    if not s or s.upper() == "ALL":
-        return ["1", "2", "3"]
-    parts = re.split(r"[+,;|\s]+", s)
-    codes = [p for p in parts if p in {"1", "2", "3"}]
-    return codes or ["1", "2", "3"]
-
-
-def _dl_set_seed(seed: Optional[int]):
+def _dl_set_seed(seed: Optional[int], deterministic: bool = True):
     if seed is None:
         return
     import random, numpy as _np, torch as _torch
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     _np.random.seed(seed)
     _torch.manual_seed(seed)
     _torch.cuda.manual_seed_all(seed)
 
+    if deterministic:
+        _torch.backends.cudnn.deterministic = True
+        _torch.backends.cudnn.benchmark = False
+        try:
+            _torch.use_deterministic_algorithms(True, warn_only=True)
+        except TypeError:
+            try:
+                _torch.use_deterministic_algorithms(True)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
 
-
-def _ensure_long_labels(y_tr_s: pd.Series, y_te_s: pd.Series):
-    """
-    把 Series 标签统一转成 torch.long（CrossEntropyLoss 的 target）。
-    - 若本身是数字，直接转；
-    - 若是字符串/分类，做一个全局映射（train+val 的并集）。
-    返回：y_tr_t, y_te_t, num_classes
-    """
-    if np.issubdtype(y_tr_s.dtype, np.number) and np.issubdtype(y_te_s.dtype, np.number):
-        y_tr_t = torch.tensor(y_tr_s.astype(int).to_numpy(), dtype=torch.long)
-        y_te_t = torch.tensor(y_te_s.astype(int).to_numpy(), dtype=torch.long)
-        num_classes = int(max(y_tr_t.max().item(), y_te_t.max().item()) + 1)
-        return y_tr_t, y_te_t, num_classes
-
-    # 字符串/分类：做映射
-    all_cats = pd.concat([y_tr_s.astype(str), y_te_s.astype(str)], axis=0).unique().tolist()
-    idx_map = {c: i for i, c in enumerate(all_cats)}
-    y_tr_t = torch.tensor([idx_map[str(v)] for v in y_tr_s.tolist()], dtype=torch.long)
-    y_te_t = torch.tensor([idx_map[str(v)] for v in y_te_s.tolist()], dtype=torch.long)
-    num_classes = len(all_cats)
-    return y_tr_t, y_te_t, num_classes
-
-def _dl_load_dataset_files(root_key: str, dataset_id: str, combo: Optional[str]):
-    """
-    严格按文件读取一个组合：
-    返回 torch 张量：Xtr, ytr, Xv, yv
-    """
-    if root_key not in DATASET_ROOTS:
-        raise HTTPException(status_code=400, detail=f"Unknown dataset root key: {root_key}")
-    project_dir = DATASET_ROOTS[root_key] / dataset_id
-    if not project_dir.exists():
-        raise HTTPException(status_code=404, detail=f"Project folder not found: {project_dir}")
-
-    x_tr_df, x_te_df, y_tr_s, y_te_s = _load_combo_dataframe(project_dir, combo)
-    # 转 tensor
-    Xtr = torch.tensor(x_tr_df.to_numpy(dtype=np.float32), dtype=torch.float32)
-    Xv  = torch.tensor(x_te_df.to_numpy(dtype=np.float32), dtype=torch.float32)
-    ytr, yv, num_classes = _ensure_long_labels(y_tr_s, y_te_s)
-    return Xtr, ytr, Xv, yv, num_classes
-
-# ---------- 训练主流程：遍历所有组合并返回完整表 ----------
 @app.post("/model/train")
 def dl_train(req: DLTrainRequest):
     job_id = str(uuid.uuid4())
     _JOBS_DL[job_id] = {"status": "queued", "step": "queued"}
 
     try:
-        # 读取配置（兼容 pydantic v1/v2 + dict）
+        # ---- parse configs ----
         if isinstance(req.model, dict):
             base_model_cfg = req.model
         else:
@@ -455,203 +511,376 @@ def dl_train(req: DLTrainRequest):
         per_combo_epochs = int(train_cfg.get("epochs", 20))
         combos: List[Optional[str]] = (req.omics_combos or [])
         if not combos:
-            combos = [None]  # 没传则当作 ALL（1+2+3）
-        total_epochs = per_combo_epochs * len(combos)
+            combos = [None]
+
+        base_seed = int(base_model_cfg.get("seed", 42))
+        seeds: List[int] = [int(s) for s in (req.seeds or [base_seed])]
+        deterministic = bool(getattr(req, "deterministic", True))
+
+        total_epochs = per_combo_epochs * len(combos) * len(seeds)
 
         rows: List[Dict[str, Any]] = []
-        biomarkers: List[Dict[str, Any]] = []   # ← 新增：每个组合的 mRNA Top50
+        biomarkers: List[Dict[str, Any]] = []
+        curves: List[Dict[str, Any]] = []
         best_overall = -1.0
 
-        _dl_set_seed(base_model_cfg.get("seed", 42))
+        # ROC (minimal, binary-only, never crash training)
+        roc_global: Optional[Dict[str, Any]] = None
+        roc_global_error: Optional[str] = None
 
-        # 静态下载目录（通过 /downloads/... 可直接访问）
+        # download dir
         out_static_dir = (STATIC_DIR / "downloads" / job_id)
         out_static_dir.mkdir(parents=True, exist_ok=True)
 
-        # —— 逐组合训练 ——
+        root_key = getattr(req, "dataset_root_key", "val")
+        project_dir = DATASET_ROOTS[root_key] / req.dataset_id
+        if not project_dir.exists():
+            raise HTTPException(status_code=404, detail=f"Project folder not found: {project_dir}")
+
+        # ---- early stopping params (minimal hardcode; stable) ----
+        use_es = True
+        patience = int(train_cfg.get("patience", 15))          # you can expose this later
+        min_delta = float(train_cfg.get("min_delta", 0.0))     # must improve by > min_delta
+
         global_epoch = 0
-        for combo_idx, combo in enumerate(combos, start=1):
-            combo_disp = "+".join(_parse_combo_str(combo))
 
-            # 严格复用 Part2 读取 + 对齐，并拿到 mRNA 切片与 ENSG 名称
-            root_key = getattr(req, "dataset_root_key", "val")
-            project_dir = DATASET_ROOTS[root_key] / req.dataset_id
-            if not project_dir.exists():
-                raise HTTPException(status_code=404, detail=f"Project folder not found: {project_dir}")
+        for seed_idx, seed in enumerate(seeds, start=1):
+            _dl_set_seed(seed, deterministic=deterministic)
 
-            x_tr_df, x_te_df, y_tr_s, y_te_s, mrna_slice, mrna_featnames = _load_combo_dataframe(project_dir, combo)
+            for combo_idx, combo in enumerate(combos, start=1):
+                combo_disp = "+".join(_parse_combo_str(combo))
 
-            # 转成张量
-            Xtr = torch.tensor(x_tr_df.values, dtype=torch.float32)
-            Xv  = torch.tensor(x_te_df.values, dtype=torch.float32)
-            # 统一把标签映射到 0..K-1（字符串也可）
-            classes = sorted(set(map(str, y_tr_s.tolist() + y_te_s.tolist())))
-            cls2id = {c: i for i, c in enumerate(classes)}
-            ytr = torch.tensor([cls2id[str(v)] for v in y_tr_s.tolist()], dtype=torch.long)
-            yv  = torch.tensor([cls2id[str(v)] for v in y_te_s.tolist()], dtype=torch.long)
-            num_classes = len(classes)
+                x_tr_df, x_te_df, y_tr_s, y_te_s, mrna_slice, mrna_featnames = _load_combo_dataframe(project_dir, combo)
 
-            # 以真实数据维度/类别数为准
-            model_cfg = dict(base_model_cfg)
-            model_cfg["input_dim"] = int(Xtr.shape[1])
-            model_cfg["num_classes"] = int(num_classes)
+                # keep pid/label aligned with validation set (for PCA scatter)
+                pids_te = [str(x) for x in x_te_df.index.tolist()]
+                labels_te = [str(v) for v in y_te_s.tolist()]
 
-            # 标准化（默认 True）
-            if bool(train_cfg.get("standardize", True)):
-                Xtr, Xv = _standardize_trainval(Xtr, Xv)
+                Xtr = torch.tensor(x_tr_df.values, dtype=torch.float32)
+                Xv  = torch.tensor(x_te_df.values, dtype=torch.float32)
 
-            # DataLoader
-            bs = int(train_cfg.get("batch_size", 64))
-            train_loader = DataLoader(TensorDataset(Xtr, ytr), batch_size=bs, shuffle=True)
-            val_loader   = DataLoader(TensorDataset(Xv,  yv ), batch_size=256, shuffle=False)
+                classes = sorted(set(map(str, y_tr_s.tolist() + y_te_s.tolist())))
+                cls2id = {c: i for i, c in enumerate(classes)}
+                ytr = torch.tensor([cls2id[str(v)] for v in y_tr_s.tolist()], dtype=torch.long)
+                yv  = torch.tensor([cls2id[str(v)] for v in y_te_s.tolist()], dtype=torch.long)
+                num_classes = len(classes)
 
-            # 模型与优化器
-            model = build_model(model_cfg).to(_DEVICE)
-            criterion = nn.CrossEntropyLoss()
-            if model_cfg.get("kind") == "linear":
-                optimizer = torch.optim.Adam(model.parameters(), lr=float(train_cfg.get("lr", 5e-4)))
-            else:
-                optimizer = torch.optim.AdamW(
-                    model.parameters(),
-                    lr=float(train_cfg.get("lr", 1e-3)),
-                    weight_decay=float(train_cfg.get("weight_decay", 1e-4)),
-                )
+                model_cfg = dict(base_model_cfg)
+                model_cfg["input_dim"] = int(Xtr.shape[1])
+                model_cfg["num_classes"] = int(num_classes)
 
-            # 训练该组合
-            best_val = -1.0
-            for ep in range(1, per_combo_epochs + 1):
-                global_epoch += 1
-                model.train()
-                for xb, yb in train_loader:
-                    xb, yb = xb.to(_DEVICE), yb.to(_DEVICE)
-                    optimizer.zero_grad()
-                    logits = model(xb)
-                    loss = criterion(logits, yb)
-                    loss.backward()
-                    optimizer.step()
+                if bool(train_cfg.get("standardize", True)):
+                    Xtr, Xv = _standardize_trainval(Xtr, Xv)
 
-                # 验证（用于进度展示 acc）
+                bs = int(train_cfg.get("batch_size", 64))
+                g = torch.Generator()
+                g.manual_seed(int(seed))
+                train_loader = DataLoader(TensorDataset(Xtr, ytr), batch_size=bs, shuffle=True, generator=g)
+                val_loader = DataLoader(TensorDataset(Xv, yv), batch_size=256, shuffle=False)
+
+                model = build_model(model_cfg).to(_DEVICE)
+                criterion = nn.CrossEntropyLoss()
+
+                if model_cfg.get("kind") == "linear":
+                    optimizer = torch.optim.Adam(model.parameters(), lr=float(train_cfg.get("lr", 5e-4)))
+                else:
+                    optimizer = torch.optim.AdamW(
+                        model.parameters(),
+                        lr=float(train_cfg.get("lr", 1e-3)),
+                        weight_decay=float(train_cfg.get("weight_decay", 1e-4)),
+                    )
+
+                # ---- loss curves + early stop state ----
+                train_losses: List[float] = []
+                val_losses: List[float] = []
+                val_accs: List[float] = []
+
+                best_val_loss = float("inf")
+                best_epoch = 0
+                bad_count = 0
+                best_state = None
+
+                # ---- training loop ----
+                for ep in range(1, per_combo_epochs + 1):
+                    global_epoch += 1
+
+                    # train loss
+                    model.train()
+                    running = 0.0
+                    n_tr = 0
+                    for xb, yb in train_loader:
+                        xb, yb = xb.to(_DEVICE), yb.to(_DEVICE)
+                        optimizer.zero_grad()
+                        logits = model(xb)
+                        loss = criterion(logits, yb)
+                        loss.backward()
+                        optimizer.step()
+
+                        bs_now = int(xb.size(0))
+                        running += float(loss.item()) * bs_now
+                        n_tr += bs_now
+
+                    train_loss = running / max(n_tr, 1)
+                    train_losses.append(float(train_loss))
+
+                    # val loss + val acc
+                    model.eval()
+                    correct, total = 0, 0
+                    val_running = 0.0
+                    n_val = 0
+                    with torch.no_grad():
+                        for xb, yb in val_loader:
+                            xb, yb = xb.to(_DEVICE), yb.to(_DEVICE)
+                            logits = model(xb)
+                            vloss = criterion(logits, yb)
+
+                            pred = logits.argmax(dim=1)
+                            correct += int((pred == yb).sum().item())
+                            total += int(len(xb))
+
+                            bs_now = int(xb.size(0))
+                            val_running += float(vloss.item()) * bs_now
+                            n_val += bs_now
+
+                    val_acc = correct / max(total, 1)
+                    val_loss = val_running / max(n_val, 1)
+                    val_accs.append(float(val_acc))
+                    val_losses.append(float(val_loss))
+
+                    # early stopping (monitor val_loss)
+                    improved = (best_val_loss - val_loss) > min_delta
+                    if improved:
+                        best_val_loss = float(val_loss)
+                        best_epoch = int(ep)
+                        bad_count = 0
+                        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    else:
+                        bad_count += 1
+
+                    best_overall = max(best_overall, float(val_acc))
+
+                    # progress update
+                    _JOBS_DL[job_id] = {
+                        "status": "running",
+                        "step": f"seed {seed_idx}/{len(seeds)} | combo {combo_idx}/{len(combos)}",
+                        "epoch": global_epoch,
+                        "epochs": total_epochs,
+                        "metrics": {
+                            "train_loss": float(train_loss),
+                            "val_loss": float(val_loss),
+                            "val_acc": float(val_acc),
+                            "best_val_loss": float(best_val_loss) if best_epoch > 0 else None,
+                            "best_epoch": int(best_epoch),
+                            "bad_count": int(bad_count),
+                            "patience": int(patience),
+                        },
+                        "current_combo": combo_disp,
+                        "current_seed": int(seed),
+                    }
+
+                    if use_es and bad_count >= patience:
+                        break
+
+                # restore best checkpoint before metrics/biomarkers
+                if best_state is not None:
+                    model.load_state_dict(best_state)
+                    model.to(_DEVICE)
+                    model.eval()
+
+                trained_epochs = len(train_losses)
+                curves.append({
+                    "combo": combo_disp,
+                    "seed": int(seed),
+                    "epochs": list(range(1, trained_epochs + 1)),
+                    "train_loss": train_losses,
+                    "val_loss": val_losses,
+                    "val_acc": val_accs,
+                    "best_epoch": int(best_epoch),
+                    "best_val_loss": float(best_val_loss) if best_epoch > 0 else None,
+                    "stopped_early": bool(trained_epochs < per_combo_epochs),
+                })
+
+                # ---- final metrics per combo (acc/f1) + ROC/AUC (binary-only) ----
+                y_true_list, y_pred_list, y_prob_list = [], [], []
                 model.eval()
-                correct, total = 0, 0
                 with torch.no_grad():
                     for xb, yb in val_loader:
-                        xb, yb = xb.to(_DEVICE), yb.to(_DEVICE)
-                        pred = model(xb).argmax(dim=1)
-                        correct += int((pred == yb).sum().item())
-                        total += len(xb)
-                val_acc = correct / max(total, 1)
-                best_val = max(best_val, val_acc)
+                        xb = xb.to(_DEVICE)
+                        logits = model(xb)
+                        probs = torch.softmax(logits, dim=1).cpu().numpy()  # [B, C]
 
-                _JOBS_DL[job_id] = {
-                    "status": "running",
-                    "step": f"combo {combo_idx}/{len(combos)}",
-                    "epoch": global_epoch,
-                    "epochs": total_epochs,
-                    "metrics": {"val_acc": val_acc},
-                    "current_combo": combo_disp,
-                }
+                        y_prob_list.append(probs)
+                        y_pred_list.append(np.argmax(probs, axis=1))
+                        y_true_list.append(yb.cpu().numpy())
 
-            # —— 组合结束：完整指标（acc/f1w/f1m） —— #
-            from sklearn.metrics import accuracy_score, f1_score
-            y_true_list, y_pred_list = [], []
-            model.eval()
-            with torch.no_grad():
-                for xb, yb in val_loader:
-                    xb = xb.to(_DEVICE)
-                    logits = model(xb)
-                    y_pred_list.append(logits.argmax(dim=1).cpu())
-                    y_true_list.append(yb.cpu())
-            y_true = torch.cat(y_true_list).numpy()
-            y_pred = torch.cat(y_pred_list).numpy()
-            acc = float(accuracy_score(y_true, y_pred))
-            f1w = float(f1_score(y_true, y_pred, average="weighted"))
-            f1m = float(f1_score(y_true, y_pred, average="macro"))
+                y_true = np.concatenate(y_true_list, axis=0)
+                y_pred = np.concatenate(y_pred_list, axis=0)
+                y_prob = np.concatenate(y_prob_list, axis=0)  # [N, C]
 
-            rows.append({
-                "project": req.dataset_id,
-                "omics": combo_disp,
-                "model": model_cfg.get("kind", "mlp"),
-                "acc": acc,
-                "f1w": f1w,
-                "f1m": f1m,
-                "n_train": int(Xtr.shape[0]),
-                "n_test": int(Xv.shape[0]),
-            })
-            best_overall = max(best_overall, best_val)
+                acc = float(accuracy_score(y_true, y_pred))
+                f1w = float(f1_score(y_true, y_pred, average="weighted"))
+                f1m = float(f1_score(y_true, y_pred, average="macro"))
 
-            # —— mRNA 贡献度（只在组合里含 '1' 时计算）+ 保存 CSV —— #
-            if mrna_slice is not None:
-                imp_all = _grad_importance_all_features(model, val_loader, _DEVICE)  # [F]
-                s, e = mrna_slice
-                mrna_scores = imp_all[s:e] if e > s else _np.array([])
+                # ROC/AUC minimal, safe
+                roc_pack = None
+                roc_err = None
+                try:
+                    C = int(y_prob.shape[1])
+                    if C == 2:
+                        y_score = y_prob[:, 1]
+                        fpr, tpr, _ = roc_curve(y_true, y_score)
+                        auc_val = float(auc(fpr, tpr))
+                        roc_pack = {
+                            "mode": "binary",
+                            "auc": auc_val,
+                            "curves": [{
+                                "name": "ROC (pos=1)",
+                                "fpr": fpr.tolist(),
+                                "tpr": tpr.tolist(),
+                                "auc": auc_val,
+                            }],
+                            "note": "Binary-only ROC/AUC (minimal mode). Multi-class is skipped.",
+                        }
+                    else:
+                        roc_pack = {"mode": "skip_multiclass", "note": f"Skip ROC/AUC for multi-class (C={C}) in minimal mode."}
+                except Exception as e:
+                    roc_err = str(e)
+                    roc_pack = {"mode": "error", "note": "ROC/AUC failed but training is unaffected."}
 
-                # 名称：优先用 1_featname.csv；长度不匹配则退化为列序号
-                if len(mrna_featnames) == (e - s):
-                    names = mrna_featnames
-                else:
-                    names = [f"mrna_{i}" for i in range(e - s)]
+                roc_global = {"combo": combo_disp, "seed": int(seed), **(roc_pack or {})}
+                roc_global_error = roc_err
 
-                if mrna_scores.size > 0:
-                    order = _np.argsort(-mrna_scores)[:50]
-                    top = []
-                    for r, idx in enumerate(order, start=1):
-                        top.append({
-                            "rank": int(r),
-                            "feature": str(names[idx]),
-                            "score": float(mrna_scores[idx]),
+                rows.append({
+                    "project": req.dataset_id,
+                    "omics": combo_disp,
+                    "model": model_cfg.get("kind", "mlp"),
+                    "seed": int(seed),
+                    "acc": acc,
+                    "f1w": f1w,
+                    "f1m": f1m,
+                    "n_train": int(Xtr.shape[0]),
+                    "n_test": int(Xv.shape[0]),
+                    "trained_epochs": int(trained_epochs),
+                    "best_epoch": int(best_epoch),
+                    "best_val_loss": float(best_val_loss) if best_epoch > 0 else None,
+                })
+
+                # ---- biomarkers + PCA (only if combo contains mRNA) ----
+                if mrna_slice is not None:
+                    imp_all = _grad_importance_all_features(model, val_loader, _DEVICE)
+                    s, e = mrna_slice
+                    mrna_scores = imp_all[s:e] if e > s else _np.array([])
+
+                    if len(mrna_featnames) == (e - s):
+                        names = mrna_featnames
+                    else:
+                        names = [f"mrna_{i}" for i in range(e - s)]
+
+                    k = int(getattr(req, "biomarker_topk", 50) or 50)
+                    if k < 1:
+                        k = 50
+                    k = min(k, 10000)
+
+                    if mrna_scores.size > 0:
+                        order = _np.argsort(-mrna_scores)[:k]
+                        top = []
+                        for r, idx in enumerate(order, start=1):
+                            top.append({
+                                "rank": int(r),
+                                "feature": str(names[idx]),
+                                "score": float(mrna_scores[idx]),
+                            })
+
+                        df_top = pd.DataFrame(top)
+                        fname = f"biomarkers_mrna_top{k}_seed{int(seed)}_combo-{combo_disp.replace('+', '-')}.csv"
+                        df_top.to_csv(out_static_dir / fname, index=False, encoding="utf-8")
+
+                        # PCA (requires helper _pca_kmeans_from_topk already defined in your file)
+                        pca_pack = None
+                        try:
+                            pca_pack = _pca_kmeans_from_topk(
+                                Xv=Xv,
+                                mrna_slice=mrna_slice,
+                                top_indices_in_mrna=order,
+                                pids=pids_te,
+                                labels=labels_te,
+                                kmeans_k=num_classes,
+                                random_state=int(seed),
+                            )
+                        except Exception:
+                            pca_pack = {"points": [], "note": "PCA failed (ignored)."}
+
+                        biomarkers.append({
+                            "combo": combo_disp,
+                            "seed": int(seed),
+                            "top_k": k,
+                            "csv": f"/downloads/{job_id}/{fname}",
+                            "top": top,
+                            "top50": top,
+                            "pca": pca_pack,
                         })
-                    # 保存 CSV 到静态目录
-                    df_top = pd.DataFrame(top)
-                    fname = f"biomarkers_mrna_combo-{combo_disp.replace('+','-')}.csv"
-                    df_top.to_csv(out_static_dir / fname, index=False, encoding="utf-8")
-                    biomarkers.append({
-                        "combo": combo_disp,
-                        "csv": f"/downloads/{job_id}/{fname}",
-                        "top50": top,
-                    })
-                else:
-                    biomarkers.append({
-                        "combo": combo_disp,
-                        "csv": None,
-                        "top50": [],
-                    })
+                    else:
+                        biomarkers.append({
+                            "combo": combo_disp,
+                            "seed": int(seed),
+                            "top_k": k,
+                            "csv": None,
+                            "top": [],
+                            "top50": [],
+                            "pca": {"points": [], "note": "No mRNA scores."},
+                        })
 
-        # —— 完成 —— #
-        outdir = Path("results") / job_id
-        outdir.mkdir(parents=True, exist_ok=True)
-        (outdir / "metrics.json").write_text(json.dumps({"best_val_acc": best_overall}), encoding="utf-8")
+        # build summary table (optional)
+        summary_rows: List[Dict[str, Any]] = []
+        try:
+            df = pd.DataFrame(rows)
+            if not df.empty and "seed" in df.columns:
+                summary = (
+                    df.groupby(["project", "omics", "model"], dropna=False)
+                      .agg(
+                        acc_mean=("acc", "mean"), acc_std=("acc", "std"),
+                        f1w_mean=("f1w", "mean"), f1w_std=("f1w", "std"),
+                        f1m_mean=("f1m", "mean"), f1m_std=("f1m", "std"),
+                        n_runs=("seed", "count"),
+                      )
+                      .reset_index()
+                )
+                summary = summary.replace({np.nan: None})
+                summary_rows = summary.to_dict(orient="records")
+        except Exception:
+            summary_rows = []
 
         _JOBS_DL[job_id] = {
             "status": "succeeded",
             "step": "done",
             "epoch": total_epochs,
             "epochs": total_epochs,
-            "metrics": {"best_val_acc": best_overall},
+            "metrics": {"best_val_acc": float(best_overall)},
             "rows": rows,
-            "biomarkers": biomarkers,   # ← 前端用这个渲染 Top50
+            "summary_rows": summary_rows,
+            "seeds": seeds,
+            "deterministic": deterministic,
+            "biomarkers": biomarkers,
+            "curves": curves,
             "selected_omics": req.omics_combos or None,
+            "requested_biomarker_topk": int(getattr(req, "biomarker_topk", 50) or 50),
+            "roc": roc_global,
+            "roc_error": roc_global_error,
         }
 
     except Exception as e:
         _JOBS_DL[job_id] = {"status": "failed", "message": str(e)}
 
     return {"job_id": job_id, "status": _JOBS_DL[job_id]["status"]}
-
-
-
-
-
 @app.get("/model/train/{job_id}")
 def dl_progress(job_id: str):
     return _JOBS_DL.get(job_id, {"status": "failed", "message": "not found"})
 
+
 # ==== 静态托管前端 ===========================================================
-STATIC_DIR = Path(__file__).parent / "static"
 if STATIC_DIR.exists():
     app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
 else:
     @app.get("/")
     def root():
         return {"ok": True, "msg": "Static UI not found. API is running."}
-
-
