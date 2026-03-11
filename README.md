@@ -64,10 +64,67 @@ uvicorn main:app --reload
 ```
 Then open http://127.0.0.1:8000 to explore the API.
 
+## 🐳Or Run with Docker
+
+### 1️⃣ Build the Docker image
+```bash
+docker build -t cancersubtypexplore:cpu .
+```
+
+### 2️⃣ Run the container
+```bash
+docker run --rm -p 8000:8000 cancersubtypexplore:cpu
+```
+
+Then open http://127.0.0.1:8000 to access the application.
+
+### 3️⃣ Run with a local data directory mounted
+If you want to use your own local dataset directory, mount it into the container:
+
+```bash
+docker run --rm -p 8000:8000 \
+  -v "/path/to/your/local/data:/app/data" \
+  cancersubtypexplore:cpu
+```
+
+For example, on Windows PowerShell:
+
+```powershell
+docker run --rm -p 8000:8000 `
+  -v "D:\path\to\your\data:/app/data" `
+  cancersubtypexplore:cpu
+```
+
+Then open http://127.0.0.1:8000 in your browser.
+
 ## 🖥️ Web Tool Preview
 
 <img width="832" height="990" alt="image" src="https://github.com/user-attachments/assets/e1cd16df-8127-44d0-baab-7d835a45c599" />
-<img width="832" height="1010" alt="image" src="https://github.com/user-attachments/assets/f9b2572b-c698-45f5-a526-becc697ad201" />
+<img width="832" height="990" alt="image" src="https://github.com/user-attachments/assets/5725132c-1274-4108-b274-58f423cfe83f" />
+
+
+
+
+<img width="832" height="328" alt="image" src="https://github.com/user-attachments/assets/09735ebe-6ba2-49a2-a465-687d3d441621" />
+
+**Figure:** ROC curve for binary classification (TCGA-UCS).
+
+
+
+<img width="832" height="276" alt="image" src="https://github.com/user-attachments/assets/0156e2a4-c7ad-4185-9635-16e799580ebb" />
+
+**Figure:** Loss curve and early stop (TCGA-BRCA).
+
+
+
+<img width="832" height="315" alt="image" src="https://github.com/user-attachments/assets/14fcd2d0-d55f-4def-bcfd-a8bb2f0c5e16" />
+
+**Figure:** PCA using only Top-50 biomarkers · Explained Variance Ratio (EVR) = 0.088, 0.065 · KMeans K=5 (TCGA-BRCA)
+
+
+
+
+
 
 
 
